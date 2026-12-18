@@ -466,7 +466,7 @@ npm run hooks # once after cloning: enables the pre-push gate
 npm run verify
 ```
 
-See [`STANDARDS.md`](./STANDARDS.md) (synced from `agent_brain/knowledge/shared-package-standards.md`).
+See `agent_brain/knowledge/shared-package-standards.md` for the shared package standards.
 
 ## Project policies
 
