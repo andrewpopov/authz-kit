@@ -431,26 +431,49 @@ this author's memory notes — same failure shape, different subsystem).
 
 ## API
 
-| Export | Purpose |
-|---|---|
-| `defineRoles(ladder, options?)` | Ordered role ladder; `normalize`/`atLeast`/`rank`, fail-closed to the lowest role. |
-| `definePolicy({ ladders, actions, superRole? })` | Typed action policy over PER-SCOPE ladders (or one ladder via the single-ladder shorthand); an unknown action key, an unconfigured-scope action, or an out-of-ladder `min` are all compile errors, and also throw at DEFINITION time as a runtime backstop (a scope with no ladder, or a `min`/`superRole` not actually a member of its ladder). |
-| `authorize(policy, action, context)` | Pure decision: `{allowed:true, role, via}` or `{allowed:false, reason}`. |
-| `mapScopeRole(parentRole, table, options?)` | Pure parent-role -> child-role lookup for scope inheritance. |
-| `createAllowlistRoleResolver(options)` | Pure, fail-closed env-allowlist admin bootstrap; `resolve`/`isAllowlisted`. |
-| `MEMBERSHIP_SCHEMA_SQL` / `MEMBERSHIP_SCHEMA_SQL_POSTGRES` | Raw-SQL DDL for the canonical `memberships` shape — apps own their migrations. |
+One entry point, `@andrewpopov/authz-kit` (`src/index.ts`). Everything is pure: no store seam, no cache, no I/O, no `process.env` reads.
 
-`RoleLadder`: `{ roles, lowest, highest, normalize, atLeast, rank }`.
-`LadderMap`: `Partial<{ global: RoleLadder<...>; org: RoleLadder<...>; resource: RoleLadder<...> }>` — which scopes a policy configures, and the ladder each one uses.
-`ActionRule<L>`: `{ scope, min }`, scope-discriminated so `min` is constrained to the ladder configured for that `scope`.
-`Decision`: `{allowed:true; role: string; via: Scope} \| {allowed:false; reason: 'NOT_A_MEMBER' | 'INSUFFICIENT_ROLE'}`.
-`Scope`: `'global' | 'org' | 'resource'`.
-`AllowlistRoleResolver`: `{ resolve(email, currentRole?), isAllowlisted(email) }`.
+### Roles
+
+- `defineRoles(ladder, options?: DefineRolesOptions): RoleLadder`: declares an ordered ladder, lowest to highest; `options.aliases` maps extra raw strings (matched trimmed and case-insensitively) to ladder roles. Throws at definition time: `defineRoles: ladder must not be empty`, `defineRoles: duplicate role "<role>" (case-insensitive collision with an existing role)`, `defineRoles: alias "<key>" targets unknown role "<target>"`, `defineRoles: alias "<key>" collides with declared role "<role>"`, and a conflicting-alias error.
+  - `ladder.normalize(raw): Role`: trim, lowercase, alias-map, match; any unknown, null, empty or non-string value becomes `lowest`. Never throws.
+  - `ladder.atLeast(role, min): boolean`: normalizes `role`, then compares ladder position.
+  - `ladder.isKnown(raw): boolean`: true only for a declared role or alias.
+  - `ladder.rank(role): number`: position of an already-normalized role (`0` is lowest).
+  - `ladder.roles`, `ladder.lowest`, `ladder.highest`: the ladder as declared.
+
+### Action policy
+
+- `definePolicy(options): Policy`: two forms. `{ ladders: { global?, org?, resource? }, actions, superRole? }` with per-scope ladders, or `{ ladders: oneLadder, actions, superRole? }` applying one ladder to all three scopes. Each action is `{ scope, min }`; types reject an unknown scope or an out-of-ladder `min`, and these also throw at definition time: `definePolicy: <action "name" | superRole> names scope "<scope>", which has no configured ladder` and `definePolicy: <label> has min role "<min>", which is not a member of the "<scope>" ladder (<roles>)`. `min` must be a declared role, not an alias.
+- `authorize(policy, action, context: AuthzContext): Decision`: never throws, fails closed. Returns `{ allowed: true, role, via: scope }`, or `{ allowed: false, reason: 'NOT_A_MEMBER' }` when the scope has no role in `context.roles`, or `'INSUFFICIENT_ROLE'` when the role is below `min` or the action is unknown (own properties only). With `superRole` set, a role in that scope at or above its `min` allows any known action, `via` that scope; an unknown action still denies.
+- `mapScopeRole(parentRole: unknown, table, options?: { fallback? }): ChildRole | undefined`: pure table lookup; a non-string or unmapped parent yields `options.fallback`, else `undefined`. Does no ladder normalization.
+
+### Allowlist bootstrap
+
+- `createAllowlistRoleResolver(options: CreateAllowlistRoleResolverOptions): AllowlistRoleResolver`: `options` are `ladder`, `adminEmails` (an array or a string split on commas, semicolons and whitespace; trimmed and lowercased), `adminRole`, `defaultRole`, optional `neverElevate`.
+  - `resolver.isAllowlisted(email: unknown): boolean`: false for any non-string or empty value.
+  - `resolver.resolve(email: unknown, currentRole?: unknown): Role`: a normalized `currentRole` in `neverElevate` is returned unchanged; an allowlisted email gets the higher of `adminRole` and `currentRole`; anyone else gets the higher of `defaultRole` and `currentRole` (never demotes a stored role).
+
+### Account-admin mutations
+
+- `defineAccountAdminPolicy(options: DefineAccountAdminPolicyOptions): AccountAdminPolicy`: freezes the policy; `selfProtection` flags (`preventRoleReduction`, `preventDeactivation`, `preventDeletion`) default to `true`. Throws `defineAccountAdminPolicy: statuses must not be empty` and `defineAccountAdminPolicy: active status "<status>" is not declared`.
+- `evaluateAccountAdminMutation(policy, { actorId, actorRole, target, mutation, activeProtectedPeerCount? }): AccountAdminDecision`: decides a `set-role`, `set-status` or `delete` mutation from facts the app already loaded. Returns `{ allowed: true, outcome: 'allowed' | 'no-op', actorRole, targetRole, targetStatus, effects: { invalidateCredentials } }` or `{ allowed: false, outcome: 'denied', reason }`. Removing an active protected target needs `activeProtectedPeerCount`; omitted denies with `MISSING_ACTIVE_PROTECTED_PEER_COUNT`, `<= 0` with `LAST_ACTIVE_PROTECTED_ACCOUNT`.
+
+### Schema constants
+
+- `MEMBERSHIP_SCHEMA_SQL`, `MEMBERSHIP_SCHEMA_SQL_POSTGRES`: `CREATE TABLE IF NOT EXISTS memberships ...` DDL strings for the canonical shape; apps own their migrations.
+
+### Types
+
+- `RoleLadder<T>`, `DefineRolesOptions<T>`: the ladder and its aliases option.
+- `Scope` (`'global' | 'org' | 'resource'`), `LadderMap` (which scopes a policy configures and each one's ladder), `RoleOf<L>` (role union of a ladder), `ActionRule<L>` (`{ scope, min }`, `min` constrained to that scope's ladder), `Policy<L, A>`, `AuthzContext` (`{ roles: { global?, org?, resource? } }`), `Decision`, `DefinePolicyOptions<L, A>`.
+- `CreateAllowlistRoleResolverOptions<T>`, `AllowlistRoleResolver<T>`.
+- `AccountAdminMutation` (`{ kind: 'set-role', role } | { kind: 'set-status', status } | { kind: 'delete' }`), `AccountAdminTarget` (`{ id, role, status }`), `AccountAdminMutationContext<Role>` (`{ actorRole, targetRole, mutation }`), `DefineAccountAdminPolicyOptions`, `AccountAdminPolicy`, `AccountAdminDecision<Role, Status>`, `AccountAdminDenyReason` (`UNKNOWN_ACTOR_ROLE`, `UNKNOWN_TARGET_ROLE`, `UNKNOWN_TARGET_STATUS`, `UNKNOWN_MUTATION_KIND`, `UNKNOWN_PROPOSED_ROLE`, `UNKNOWN_PROPOSED_STATUS`, `SELF_ROLE_REDUCTION`, `SELF_DEACTIVATION`, `SELF_DELETION`, `TARGET_MANAGEMENT_FORBIDDEN`, `ROLE_ASSIGNMENT_FORBIDDEN`, `MISSING_ACTIVE_PROTECTED_PEER_COUNT`, `LAST_ACTIVE_PROTECTED_ACCOUNT`).
 
 ## Install
 
 ```
-npm install github:andrewpopov/authz-kit#v0.3.2
+npm install github:andrewpopov/authz-kit#v0.3.3
 ```
 
 ## Standards
